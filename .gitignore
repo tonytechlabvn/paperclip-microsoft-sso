@@ -1,0 +1,4 @@
+.env
+out.tar
+backups/
+.DS_Store

@@ -1,0 +1,330 @@
+diff --git a/docs/deploy/environment-variables.md b/docs/deploy/environment-variables.md
+index da478ea9..157c8319 100644
+--- a/docs/deploy/environment-variables.md
++++ b/docs/deploy/environment-variables.md
+@@ -264,6 +264,7 @@ Set the first four variables to show a provider button on the sign-in page. Set
+ | `PAPERCLIP_AUTH_OIDC_DISCOVERY_URL` | The provider's `.well-known/openid-configuration` URL |
+ | `PAPERCLIP_AUTH_OIDC_CLIENT_ID` | OAuth client id |
+ | `PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL`, `PAPERCLIP_AUTH_OIDC_TOKEN_URL`, `PAPERCLIP_AUTH_OIDC_USERINFO_URL` | Optional explicit endpoints. The discovery document is fetched once at server start, so set these to keep sign-in working when the provider is unreachable then |
++| `PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID`, `PAPERCLIP_AUTH_OIDC_TRUSTED_EMAIL_DOMAIN` | Optional, set together, for Microsoft Entra ID, which does not send `email_verified`. An email of this domain counts as verified when the signed ID token comes from exactly this tenant; every other email is refused. Leave `PAPERCLIP_AUTH_OIDC_USERINFO_URL` unset, because that path does not read the ID token |
+ | `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` | OAuth client secret. Startup fails when OIDC is configured without it |
+ 
+ ## Secrets
+diff --git a/packages/shared/src/config-schema.ts b/packages/shared/src/config-schema.ts
+index c0aaf205..4df0a15d 100644
+--- a/packages/shared/src/config-schema.ts
++++ b/packages/shared/src/config-schema.ts
+@@ -64,7 +64,17 @@ export const authOidcConfigSchema = z.object({
+   tokenUrl: z.string().url().optional(),
+   userInfoUrl: z.string().url().optional(),
+   clientId: z.string().min(1),
+-}).strict();
++  trustedTenantId: z.string().uuid().toLowerCase().optional(),
++  trustedEmailDomain: z.string().toLowerCase().regex(/^[a-z0-9-]+(\.[a-z0-9-]+)+$/).optional(),
++}).strict().superRefine((value, ctx) => {
++  // Half of the pair would silently leave the tenant untrusted.
++  if (Boolean(value.trustedTenantId) === Boolean(value.trustedEmailDomain)) return;
++  ctx.addIssue({
++    code: "custom",
++    path: [value.trustedTenantId ? "trustedEmailDomain" : "trustedTenantId"],
++    message: "trustedTenantId and trustedEmailDomain must be set together",
++  });
++});
+ 
+ export const authConfigSchema = z.object({
+   baseUrlMode: z.enum(AUTH_BASE_URL_MODES).default("auto"),
+diff --git a/server/src/__tests__/auth-oidc-config.test.ts b/server/src/__tests__/auth-oidc-config.test.ts
+index dba3a355..3d0e8064 100644
+--- a/server/src/__tests__/auth-oidc-config.test.ts
++++ b/server/src/__tests__/auth-oidc-config.test.ts
+@@ -44,4 +44,17 @@ describe("OpenID Connect settings", () => {
+     isolate({ PAPERCLIP_AUTH_OIDC_PROVIDER_ID: "idp" });
+     expect(() => loadConfig()).toThrow(/displayName, discoveryUrl, clientId/);
+   });
++
++  it("reads a trusted tenant only as a complete pair", () => {
++    const tenant = { PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID: "11111111-2222-4333-8444-555555555555" };
++    const domain = { PAPERCLIP_AUTH_OIDC_TRUSTED_EMAIL_DOMAIN: "contoso.com" };
++    isolate({ ...oidcEnv, ...tenant, ...domain });
++    expect(loadConfig().authOidc).toMatchObject({ trustedTenantId: tenant.PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID, trustedEmailDomain: "contoso.com" });
++    isolate({ ...oidcEnv, ...tenant, PAPERCLIP_AUTH_OIDC_TRUSTED_EMAIL_DOMAIN: "" });
++    expect(() => loadConfig()).toThrow(/trustedEmailDomain/);
++    isolate({ ...oidcEnv, ...domain, PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID: "" });
++    expect(() => loadConfig()).toThrow(/trustedTenantId/);
++    isolate({ ...oidcEnv, ...domain, PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID: "common" });
++    expect(() => loadConfig()).toThrow(/trustedTenantId/);
++  });
+ });
+diff --git a/server/src/__tests__/better-auth-oidc.integration.test.ts b/server/src/__tests__/better-auth-oidc.integration.test.ts
+index 90880343..a12be4b7 100644
+--- a/server/src/__tests__/better-auth-oidc.integration.test.ts
++++ b/server/src/__tests__/better-auth-oidc.integration.test.ts
+@@ -1,3 +1,5 @@
++import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
++import { hashPassword } from "better-auth/crypto";
+ import express from "express";
+ import request from "supertest";
+ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+@@ -138,3 +140,198 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
+     expect(users.map((user) => user.email)).not.toContain("stranger@example.com");
+   });
+ });
++
++// Entra ID leaves out `email_verified`. With a trusted tenant configured, an
++// email counts as verified only in a signed ID token from exactly that tenant.
++const TENANT = "11111111-2222-4333-8444-555555555555";
++const OTHER_TENANT = "99999999-2222-4333-8444-555555555555";
++const ENTRA_ISSUER = `https://login.microsoftonline.com/${TENANT}/v2.0`;
++const ENTRA = `https://login.microsoftonline.com/${TENANT}`;
++
++const b64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
++
++describeEmbeddedPostgres("OpenID Connect sign-in with a trusted Entra tenant", () => {
++  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
++  let db!: ReturnType<typeof createDb>;
++  let trusting!: express.Express;
++  let plain!: express.Express;
++  let idToken = "";
++  let nextUser = 0;
++  const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
++  const stranger = generateKeyPairSync("rsa", { modulusLength: 2048 });
++
++  function buildApp(trust: Record<string, string>) {
++    const config = {
++      deploymentMode: "authenticated",
++      deploymentExposure: "private",
++      authBaseUrlMode: "explicit",
++      authPublicBaseUrl: ORIGIN,
++      authDisableSignUp: true,
++      allowedHostnames: ["127.0.0.1"],
++      port: 41998,
++      authOidc: {
++        providerId: "entra",
++        displayName: "Microsoft",
++        discoveryUrl: `${ENTRA_ISSUER}/.well-known/openid-configuration`,
++        clientId: "paperclip",
++        ...trust,
++      },
++    } as unknown as Config;
++    const app = express();
++    app.all("/api/auth/{*authPath}", createBetterAuthHandler(createBetterAuthInstance(db, config, [ORIGIN])));
++    return app;
++  }
++
++  beforeAll(async () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "better-auth-secret-for-entra-callback-tests");
++    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "client-secret");
++    vi.stubEnv("PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "false");
++    database = await startEmbeddedPostgresTestDatabase("paperclip-better-auth-entra-");
++    db = createDb(database.connectionString);
++    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
++      const url = input instanceof Request ? input.url : String(input);
++      if (url === `${ENTRA_ISSUER}/.well-known/openid-configuration`) {
++        return Response.json({
++          issuer: ENTRA_ISSUER,
++          authorization_endpoint: `${ENTRA}/oauth2/v2.0/authorize`,
++          token_endpoint: `${ENTRA}/oauth2/v2.0/token`,
++          jwks_uri: `${ENTRA}/discovery/v2.0/keys`,
++          userinfo_endpoint: "https://graph.microsoft.com/oidc/userinfo",
++          id_token_signing_alg_values_supported: ["RS256"],
++        });
++      }
++      if (url === `${ENTRA}/oauth2/v2.0/token`) {
++        return Response.json({ access_token: "token", token_type: "Bearer", id_token: idToken });
++      }
++      if (url === `${ENTRA}/discovery/v2.0/keys`) {
++        return Response.json({ keys: [{ ...signing.publicKey.export({ format: "jwk" }), kid: "k1", use: "sig", alg: "RS256" }] });
++      }
++      throw new Error(`unexpected fetch ${url}`);
++    }));
++    trusting = buildApp({ trustedTenantId: TENANT, trustedEmailDomain: "contoso.com" });
++    plain = buildApp({});
++  }, 60_000);
++
++  afterAll(async () => {
++    vi.unstubAllGlobals();
++    vi.unstubAllEnvs();
++    await database?.cleanup();
++  });
++
++  async function addUser(email: string, emailVerified = true) {
++    const id = `user-${++nextUser}`;
++    const now = new Date();
++    await db.insert(authUsers).values({ id, name: id, email, emailVerified, createdAt: now, updatedAt: now });
++    return id;
++  }
++
++  async function signIn(claims: Record<string, unknown>, options: {
++    app?: express.Express;
++    key?: KeyObject;
++    state?: string;
++    nonce?: string;
++  } = {}) {
++    const app = options.app ?? trusting;
++    const start = await request(app).post("/api/auth/sign-in/social").set("origin", ORIGIN).send({ provider: "entra", callbackURL: "/" });
++    expect(start.status).toBe(200);
++    const authorize = new URL(start.body.url);
++    const now = Math.floor(Date.now() / 1000);
++    const nonce = options.nonce ?? authorize.searchParams.get("nonce");
++    const head = b64url({ alg: "RS256", typ: "JWT", kid: "k1" });
++    const body = b64url({
++      iss: ENTRA_ISSUER, aud: "paperclip", tid: TENANT, iat: now, nbf: now, exp: now + 3600, name: "Person",
++      ...(nonce ? { nonce } : {}), ...claims,
++    });
++    idToken = `${head}.${body}.${sign("RSA-SHA256", Buffer.from(`${head}.${body}`), options.key ?? signing.privateKey).toString("base64url")}`;
++    const cookies = (start.headers["set-cookie"] as unknown as string[]).map((cookie) => cookie.split(";")[0]);
++    const callback = await request(app)
++      .get("/api/auth/callback/entra")
++      .query({ code: "code", state: options.state ?? authorize.searchParams.get("state")! })
++      .set("cookie", cookies.join("; "));
++    return { callback, authorize };
++  }
++
++  async function linkedUser(sub: string) {
++    const accounts = await db.select().from(authAccounts);
++    return accounts.find((account) => account.providerId === "entra" && account.accountId === sub)?.userId;
++  }
++
++  async function expectRefused(result: { callback: request.Response }, sub: string) {
++    expect(sessionCookies(result.callback)).toHaveLength(0);
++    expect(await linkedUser(sub)).toBeUndefined();
++  }
++
++  it("signs in the existing user although the token has no email_verified", async () => {
++    const id = await addUser("an@contoso.com");
++    const { callback, authorize } = await signIn({ sub: "an", email: "an@contoso.com" });
++    expect(sessionCookies(callback).length).toBeGreaterThan(0);
++    expect(await linkedUser("an")).toBe(id);
++    expect(authorize.searchParams.get("redirect_uri")).toBe(`${ORIGIN}/api/auth/callback/entra`);
++    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
++    expect(authorize.searchParams.get("nonce")).toBeTruthy();
++  });
++
++  it("keeps a linked user signed in by subject after the email changed at Microsoft", async () => {
++    const id = await addUser("binh@contoso.com");
++    await signIn({ sub: "binh", email: "binh@contoso.com" });
++    const { callback } = await signIn({ sub: "binh", email: "binh.moi@contoso.com" });
++    expect(sessionCookies(callback).length).toBeGreaterThan(0);
++    expect(await linkedUser("binh")).toBe(id);
++  });
++
++  it.each([
++    ["another tenant id", { tid: OTHER_TENANT }],
++    ["another tenant id that claims a verified email", { tid: OTHER_TENANT, email_verified: true }],
++    ["another issuer", { iss: `https://login.microsoftonline.com/${OTHER_TENANT}/v2.0` }],
++    ["no tenant id", { tid: undefined }],
++    ["another audience", { aud: "someone-else" }],
++    ["an expired token", { exp: Math.floor(Date.now() / 1000) - 3600, iat: Math.floor(Date.now() / 1000) - 7200, nbf: Math.floor(Date.now() / 1000) - 7200 }],
++  ])("refuses %s", async (name, claims) => {
++    const sub = `refused-${name}`;
++    const email = `u${++nextUser}@contoso.com`;
++    await addUser(email);
++    await expectRefused(await signIn({ sub, email, ...claims }), sub);
++  });
++
++  it("refuses a wrong signature, nonce or state", async () => {
++    await addUser("chi@contoso.com");
++    const claims = { sub: "chi", email: "chi@contoso.com" };
++    await expectRefused(await signIn(claims, { key: stranger.privateKey }), "chi");
++    await expectRefused(await signIn(claims, { nonce: "wrong" }), "chi");
++    await expectRefused(await signIn(claims, { state: "wrong" }), "chi");
++  });
++
++  it("refuses a guest whose email is outside the trusted domain", async () => {
++    for (const email of ["khach@example.com", "khach@contoso.com.example.com", "khach@xcontoso.com"]) {
++      await addUser(email);
++      await expectRefused(await signIn({ sub: email, email, email_verified: true }), email);
++    }
++  });
++
++  it("creates nobody for an email Paperclip does not know", async () => {
++    await expectRefused(await signIn({ sub: "la", email: "la@contoso.com" }), "la");
++    expect((await db.select().from(authUsers)).map((user) => user.email)).not.toContain("la@contoso.com");
++  });
++
++  it("does not link an account whose own email is unverified", async () => {
++    await addUser("dung@contoso.com", false);
++    await expectRefused(await signIn({ sub: "dung", email: "dung@contoso.com" }), "dung");
++  });
++
++  it("without a trusted tenant, still requires email_verified", async () => {
++    await addUser("em@contoso.com");
++    await expectRefused(await signIn({ sub: "em", email: "em@contoso.com" }, { app: plain }), "em");
++  });
++
++  it("password sign-in still works beside the provider", async () => {
++    const id = await addUser("mk@contoso.com");
++    const now = new Date();
++    await db.insert(authAccounts).values({
++      id: "credential-mk", accountId: id, providerId: "credential", issuer: "local:credential", userId: id,
++      password: await hashPassword("correct horse battery"), createdAt: now, updatedAt: now,
++    } as typeof authAccounts.$inferInsert);
++    const attempt = (password: string) => request(trusting).post("/api/auth/sign-in/email").set("origin", ORIGIN).send({ email: "mk@contoso.com", password });
++    expect(sessionCookies(await attempt("correct horse battery")).length).toBeGreaterThan(0);
++    expect(sessionCookies(await attempt("wrong"))).toHaveLength(0);
++  });
++});
+diff --git a/server/src/auth/better-auth.ts b/server/src/auth/better-auth.ts
+index 305def38..01369d3d 100644
+--- a/server/src/auth/better-auth.ts
++++ b/server/src/auth/better-auth.ts
+@@ -56,6 +56,24 @@ const oidcUserInfoSchema = z.object({
+   picture: z.string().optional(),
+ });
+ 
++/**
++ * Entra ID does not send `email_verified`. An email counts as verified when the
++ * signed ID token was issued by exactly the trusted tenant and the address is
++ * in its domain. A guest of the tenant keeps an address of another domain.
++ */
++export function isTrustedTenantEmail(
++  profile: Record<string, unknown>,
++  trust: { trustedTenantId: string; trustedEmailDomain: string },
++): boolean {
++  return (
++    profile.iss === `https://login.microsoftonline.com/${trust.trustedTenantId}/v2.0` &&
++    profile.tid === trust.trustedTenantId &&
++    typeof profile.email === "string" &&
++    profile.email.toLowerCase().split("@").length === 2 &&
++    profile.email.toLowerCase().endsWith(`@${trust.trustedEmailDomain}`)
++  );
++}
++
+ const AUTH_COOKIE_PREFIX_FALLBACK = "default";
+ const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
+ 
+@@ -346,6 +364,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+ 
+   if (oidc) {
+     const userInfoUrl = oidc.userInfoUrl;
++    const { trustedTenantId, trustedEmailDomain } = oidc;
+     const oidcPlugin = genericOAuth({
+       config: [
+         {
+@@ -374,6 +393,13 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+                 },
+               }
+             : { requireIdTokenVerification: true }),
++          ...(trustedTenantId && trustedEmailDomain
++            ? {
++                mapProfileToUser: (profile: Record<string, unknown>) => ({
++                  emailVerified: isTrustedTenantEmail(profile, { trustedTenantId, trustedEmailDomain }),
++                }),
++              }
++            : {}),
+           clientId: oidc.clientId,
+           clientSecret: oidcSecret,
+           scopes: ["openid", "email", "profile"],
+diff --git a/server/src/config.ts b/server/src/config.ts
+index e46c0382..a36b1079 100644
+--- a/server/src/config.ts
++++ b/server/src/config.ts
+@@ -255,6 +255,8 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
+     tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
+     userInfoUrl: process.env.PAPERCLIP_AUTH_OIDC_USERINFO_URL,
+     clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
++    trustedTenantId: process.env.PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID || undefined,
++    trustedEmailDomain: process.env.PAPERCLIP_AUTH_OIDC_TRUSTED_EMAIL_DOMAIN || undefined,
+   };
+   const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
+   if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {

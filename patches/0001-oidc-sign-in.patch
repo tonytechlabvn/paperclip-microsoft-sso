@@ -1,0 +1,919 @@
+diff --git a/cli/src/__tests__/configure.test.ts b/cli/src/__tests__/configure.test.ts
+index cbd7016879d0..b735435985fb 100644
+--- a/cli/src/__tests__/configure.test.ts
++++ b/cli/src/__tests__/configure.test.ts
+@@ -1,17 +1,32 @@
+ import fs from "node:fs";
+ import os from "node:os";
+ import path from "node:path";
+-import { afterEach, describe, expect, it } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { configure } from "../commands/configure.js";
++import { readConfig } from "../config/store.js";
+ import type { PaperclipConfig } from "../config/schema.js";
+ 
++vi.mock("../prompts/server.js", () => ({
++  promptServer: vi.fn(async ({ currentServer }) => ({
++    server: currentServer,
++    auth: { baseUrlMode: "auto", disableSignUp: false },
++  })),
++}));
++
+ const ORIGINAL_EXIT_CODE = process.exitCode;
+ 
+ afterEach(() => {
+   process.exitCode = ORIGINAL_EXIT_CODE;
+ });
+ 
+-function writeBaseConfig(configPath: string) {
++const oidc = {
++  providerId: "idp",
++  displayName: "Company sign-in",
++  discoveryUrl: "https://idp.example.test/.well-known/openid-configuration",
++  clientId: "paperclip",
++};
++
++function writeBaseConfig(configPath: string, auth: PaperclipConfig["auth"] = { baseUrlMode: "auto", disableSignUp: false }) {
+   const base: PaperclipConfig = {
+     $meta: {
+       version: 1,
+@@ -42,10 +57,7 @@ function writeBaseConfig(configPath: string) {
+       allowedHostnames: [],
+       serveUi: true,
+     },
+-    auth: {
+-      baseUrlMode: "auto",
+-      disableSignUp: false,
+-    },
++    auth,
+     telemetry: {
+       enabled: true,
+     },
+@@ -121,4 +133,18 @@ describe("configure command", () => {
+       fs.rmSync(root, { recursive: true, force: true });
+     }
+   });
++
++  it("keeps the OpenID Connect provider when server settings change", async () => {
++    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-configure-oidc-"));
++    const configPath = path.join(root, "config.json");
++    writeBaseConfig(configPath, { baseUrlMode: "auto", disableSignUp: false, oidc });
++
++    try {
++      await configure({ config: configPath, section: "server" });
++
++      expect(readConfig(configPath)?.auth.oidc).toEqual(oidc);
++    } finally {
++      fs.rmSync(root, { recursive: true, force: true });
++    }
++  });
+ });
+diff --git a/cli/src/commands/configure.ts b/cli/src/commands/configure.ts
+index 126fcc414bf6..a241588bea1a 100644
+--- a/cli/src/commands/configure.ts
++++ b/cli/src/commands/configure.ts
+@@ -186,7 +186,7 @@ export async function configure(opts: {
+             currentAuth: config.auth,
+           });
+           config.server = server;
+-          config.auth = auth;
++          config.auth = { ...auth, oidc: config.auth?.oidc };
+         }
+         break;
+       case "storage":
+diff --git a/docs/deploy/environment-variables.md b/docs/deploy/environment-variables.md
+index 383de84ffdda..da478ea979ff 100644
+--- a/docs/deploy/environment-variables.md
++++ b/docs/deploy/environment-variables.md
+@@ -253,6 +253,19 @@ unavailable qualification. The JSON result records the manifests, daemon hash
+ and provider scope. Qualify the candidate before publishing or deploying it;
+ a refusal should leave the current deployment serving.
+ 
++### OpenID Connect sign-in
++
++Set the first four variables to show a provider button on the sign-in page. Set `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` as well. The provider uses PKCE and never creates accounts. A user can sign in only when an account with the same email exists and the provider reports that email as verified. Better Auth also requires the existing account's own email to be marked verified, so an account that was never verified cannot sign in this way. Startup fails if only some of the variables are set or a value is invalid. The same fields are available as `auth.oidc` in the config file, except for the secret.
++
++| Variable | Description |
++| --- | --- |
++| `PAPERCLIP_AUTH_OIDC_PROVIDER_ID` | Lowercase provider id, for example `kanidm` |
++| `PAPERCLIP_AUTH_OIDC_DISPLAY_NAME` | Label of the sign-in button |
++| `PAPERCLIP_AUTH_OIDC_DISCOVERY_URL` | The provider's `.well-known/openid-configuration` URL |
++| `PAPERCLIP_AUTH_OIDC_CLIENT_ID` | OAuth client id |
++| `PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL`, `PAPERCLIP_AUTH_OIDC_TOKEN_URL`, `PAPERCLIP_AUTH_OIDC_USERINFO_URL` | Optional explicit endpoints. The discovery document is fetched once at server start, so set these to keep sign-in working when the provider is unreachable then |
++| `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` | OAuth client secret. Startup fails when OIDC is configured without it |
++
+ ## Secrets
+ 
+ | Variable | Default | Description |
+diff --git a/packages/shared/src/config-schema.ts b/packages/shared/src/config-schema.ts
+index f9c8d41cb09f..c0aaf2052dd6 100644
+--- a/packages/shared/src/config-schema.ts
++++ b/packages/shared/src/config-schema.ts
+@@ -56,10 +56,21 @@ export const serverConfigSchema = z.object({
+   serveUi: z.boolean().default(true),
+ }).passthrough();
+ 
++export const authOidcConfigSchema = z.object({
++  providerId: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
++  displayName: z.string().min(1),
++  discoveryUrl: z.string().url(),
++  authorizationUrl: z.string().url().optional(),
++  tokenUrl: z.string().url().optional(),
++  userInfoUrl: z.string().url().optional(),
++  clientId: z.string().min(1),
++}).strict();
++
+ export const authConfigSchema = z.object({
+   baseUrlMode: z.enum(AUTH_BASE_URL_MODES).default("auto"),
+   publicBaseUrl: z.string().url().optional(),
+   disableSignUp: z.boolean().default(false),
++  oidc: authOidcConfigSchema.optional(),
+ }).passthrough();
+ 
+ export const storageLocalDiskConfigSchema = z.object({
+@@ -199,6 +210,7 @@ export type StorageLocalDiskConfig = z.infer<typeof storageLocalDiskConfigSchema
+ export type StorageS3Config = z.infer<typeof storageS3ConfigSchema>;
+ export type SecretsConfig = z.infer<typeof secretsConfigSchema>;
+ export type SecretsLocalEncryptedConfig = z.infer<typeof secretsLocalEncryptedConfigSchema>;
++export type AuthOidcConfig = z.infer<typeof authOidcConfigSchema>;
+ export type AuthConfig = z.infer<typeof authConfigSchema>;
+ export type TelemetryConfig = z.infer<typeof telemetryConfigSchema>;
+ export type UpdatesConfig = z.infer<typeof updatesConfigSchema>;
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index a22ae2c4f2de..c78b5161ac48 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -2818,6 +2818,7 @@ export {
+   loggingConfigSchema,
+   serverConfigSchema,
+   authConfigSchema,
++  authOidcConfigSchema,
+   secretsConfigSchema,
+   storageConfigSchema,
+   storageLocalDiskConfigSchema,
+@@ -2837,6 +2838,7 @@ export {
+   type LoggingConfig,
+   type ServerConfig,
+   type AuthConfig,
++  type AuthOidcConfig,
+   type StorageConfig,
+   type StorageLocalDiskConfig,
+   type StorageS3Config,
+diff --git a/server/src/__tests__/auth-oidc-config.test.ts b/server/src/__tests__/auth-oidc-config.test.ts
+new file mode 100644
+index 000000000000..dba3a3555f61
+--- /dev/null
++++ b/server/src/__tests__/auth-oidc-config.test.ts
+@@ -0,0 +1,47 @@
++import os from "node:os";
++import path from "node:path";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { loadConfig } from "../config.js";
++
++const oidcEnv = {
++  PAPERCLIP_AUTH_OIDC_PROVIDER_ID: "idp",
++  PAPERCLIP_AUTH_OIDC_DISPLAY_NAME: "Company sign-in",
++  PAPERCLIP_AUTH_OIDC_DISCOVERY_URL: "https://idp.example.test/.well-known/openid-configuration",
++  PAPERCLIP_AUTH_OIDC_CLIENT_ID: "paperclip",
++};
++
++function isolate(overrides: Record<string, string>) {
++  vi.stubEnv("PAPERCLIP_CONFIG", path.join(os.tmpdir(), `paperclip-oidc-config-${process.pid}.json`));
++  vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", "local_trusted");
++  vi.stubEnv("PAPERCLIP_DEPLOYMENT_EXPOSURE", "private");
++  vi.stubEnv("PAPERCLIP_BIND", "loopback");
++  vi.stubEnv("HOST", "127.0.0.1");
++  for (const key of Object.keys(oidcEnv)) vi.stubEnv(key, "");
++  for (const [key, value] of Object.entries(overrides)) vi.stubEnv(key, value);
++}
++
++afterEach(() => {
++  vi.unstubAllEnvs();
++});
++
++describe("OpenID Connect settings", () => {
++  it("leaves the provider unset when no variable is set", () => {
++    isolate({});
++    expect(loadConfig().authOidc).toBeUndefined();
++  });
++
++  it("reads a complete set of variables", () => {
++    isolate(oidcEnv);
++    expect(loadConfig().authOidc).toMatchObject({ providerId: "idp", clientId: "paperclip" });
++  });
++
++  it("names the invalid fields instead of ignoring the settings", () => {
++    isolate({ ...oidcEnv, PAPERCLIP_AUTH_OIDC_DISCOVERY_URL: "not-a-url" });
++    expect(() => loadConfig()).toThrow("Invalid PAPERCLIP_AUTH_OIDC_* settings: discoveryUrl");
++  });
++
++  it("rejects a partial set of variables", () => {
++    isolate({ PAPERCLIP_AUTH_OIDC_PROVIDER_ID: "idp" });
++    expect(() => loadConfig()).toThrow(/displayName, discoveryUrl, clientId/);
++  });
++});
+diff --git a/server/src/__tests__/better-auth-oidc.integration.test.ts b/server/src/__tests__/better-auth-oidc.integration.test.ts
+new file mode 100644
+index 000000000000..908803437877
+--- /dev/null
++++ b/server/src/__tests__/better-auth-oidc.integration.test.ts
+@@ -0,0 +1,140 @@
++import express from "express";
++import request from "supertest";
++import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
++import { authAccounts, authUsers, createDb } from "@paperclipai/db";
++import {
++  getEmbeddedPostgresTestSupport,
++  startEmbeddedPostgresTestDatabase,
++} from "./helpers/embedded-postgres.js";
++import { createBetterAuthHandler, createBetterAuthInstance } from "../auth/better-auth.js";
++import type { Config } from "../config.js";
++
++const ORIGIN = "http://127.0.0.1:41998";
++const IDP = "https://idp.example.test";
++const KNOWN_EMAIL = "founder@example.com";
++
++const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
++const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
++
++function sessionCookies(response: request.Response): string[] {
++  const raw = response.headers["set-cookie"];
++  const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
++  return cookies.filter((cookie) => cookie.includes("session_token") && !/Max-Age=0/i.test(cookie));
++}
++
++describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real schema", () => {
++  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
++  let db!: ReturnType<typeof createDb>;
++  let app!: express.Express;
++  let profile: Record<string, unknown> = {};
++  const originalEnv = {
++    secret: process.env.BETTER_AUTH_SECRET,
++    client: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET,
++    rateLimit: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
++  };
++
++  beforeAll(async () => {
++    process.env.BETTER_AUTH_SECRET = "better-auth-secret-for-oidc-callback-tests";
++    process.env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET = "client-secret";
++    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
++    database = await startEmbeddedPostgresTestDatabase("paperclip-better-auth-oidc-");
++    db = createDb(database.connectionString);
++    const config = {
++      deploymentMode: "authenticated",
++      deploymentExposure: "private",
++      authBaseUrlMode: "explicit",
++      authPublicBaseUrl: ORIGIN,
++      authDisableSignUp: false,
++      allowedHostnames: ["127.0.0.1"],
++      port: 41998,
++      authOidc: {
++        providerId: "idp",
++        displayName: "Company sign-in",
++        discoveryUrl: `${IDP}/.well-known/openid-configuration`,
++        userInfoUrl: `${IDP}/userinfo`,
++        clientId: "paperclip",
++      },
++    } as unknown as Config;
++    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
++      const url = String(input);
++      if (url.endsWith("/.well-known/openid-configuration")) {
++        return Response.json({
++          issuer: IDP,
++          authorization_endpoint: `${IDP}/authorize`,
++          token_endpoint: `${IDP}/token`,
++          userinfo_endpoint: `${IDP}/userinfo`,
++          id_token_signing_alg_values_supported: ["ES256"],
++        });
++      }
++      if (url === `${IDP}/token`) return Response.json({ access_token: "token", token_type: "Bearer" });
++      if (url === `${IDP}/userinfo`) return Response.json(profile);
++      throw new Error(`unexpected fetch ${url}`);
++    }));
++    app = express();
++    app.all("/api/auth/{*authPath}", createBetterAuthHandler(createBetterAuthInstance(db, config, [ORIGIN])));
++    const now = new Date();
++    await db.insert(authUsers).values({ id: "founder", name: "Founder", email: KNOWN_EMAIL, emailVerified: true, createdAt: now, updatedAt: now });
++  }, 60_000);
++
++  afterEach(() => {
++    profile = {};
++  });
++
++  afterAll(async () => {
++    vi.unstubAllGlobals();
++    await database?.cleanup();
++    for (const [key, value] of [
++      ["BETTER_AUTH_SECRET", originalEnv.secret],
++      ["PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", originalEnv.client],
++      ["PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", originalEnv.rateLimit],
++    ] as const) {
++      if (value === undefined) delete process.env[key];
++      else process.env[key] = value;
++    }
++  });
++
++  async function signInWithProvider(claims: Record<string, unknown>) {
++    profile = { sub: "subject-1", name: "Person", ...claims };
++    const start = await request(app)
++      .post("/api/auth/sign-in/social")
++      .set("origin", ORIGIN)
++      .send({ provider: "idp", callbackURL: "/" });
++    expect(start.status).toBe(200);
++    const state = new URL(start.body.url).searchParams.get("state")!;
++    const cookies = (start.headers["set-cookie"] as unknown as string[]).map((cookie) => cookie.split(";")[0]);
++    return request(app)
++      .get("/api/auth/callback/idp")
++      .query({ code: "code", state })
++      .set("cookie", cookies.join("; "));
++  }
++
++  it("signs in the existing user whose email the provider verified", async () => {
++    const callback = await signInWithProvider({ email: KNOWN_EMAIL, email_verified: true });
++    expect(sessionCookies(callback).length).toBeGreaterThan(0);
++    const accounts = await db.select().from(authAccounts);
++    expect(accounts.some((account) => account.providerId === "idp")).toBe(true);
++  });
++
++  it("does not sign in an email the provider has not verified", async () => {
++    const before = (await db.select().from(authAccounts)).length;
++    const callback = await signInWithProvider({ email: KNOWN_EMAIL, email_verified: false, sub: "subject-2" });
++    expect(sessionCookies(callback)).toHaveLength(0);
++    expect(await db.select().from(authAccounts)).toHaveLength(before);
++  });
++
++  it("does not link an account whose own email is unverified", async () => {
++    const now = new Date();
++    await db.insert(authUsers).values({ id: "pending", name: "Pending", email: "pending@example.com", emailVerified: false, createdAt: now, updatedAt: now });
++    const before = (await db.select().from(authAccounts)).length;
++    const callback = await signInWithProvider({ email: "pending@example.com", email_verified: true, sub: "subject-4" });
++    expect(sessionCookies(callback)).toHaveLength(0);
++    expect(await db.select().from(authAccounts)).toHaveLength(before);
++  });
++
++  it("does not create a user for an unknown email", async () => {
++    const callback = await signInWithProvider({ email: "stranger@example.com", email_verified: true, sub: "subject-3" });
++    expect(sessionCookies(callback)).toHaveLength(0);
++    const users = await db.select().from(authUsers);
++    expect(users.map((user) => user.email)).not.toContain("stranger@example.com");
++  });
++});
+diff --git a/server/src/__tests__/better-auth.test.ts b/server/src/__tests__/better-auth.test.ts
+index 7ef98f3d3516..03e8cf4c4edb 100644
+--- a/server/src/__tests__/better-auth.test.ts
++++ b/server/src/__tests__/better-auth.test.ts
+@@ -1,8 +1,11 @@
+-import { afterEach, describe, expect, it } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import type { BetterAuthOptions } from "better-auth";
+ import { getCookies } from "better-auth/cookies";
++import type { Db } from "@paperclipai/db";
++import type { Config } from "../config.js";
+ import {
+   buildBetterAuthAdvancedOptions,
++  createBetterAuthInstance,
+   buildBetterAuthRateLimitOptions,
+   deriveAuthCookiePrefix,
+   deriveAuthTrustedOrigins,
+@@ -14,6 +17,8 @@ const ORIGINAL_INSTANCE_ID = process.env.PAPERCLIP_INSTANCE_ID;
+ const ORIGINAL_PUBLIC_URL = process.env.PAPERCLIP_PUBLIC_URL;
+ 
+ afterEach(() => {
++  vi.unstubAllEnvs();
++  vi.unstubAllGlobals();
+   if (ORIGINAL_INSTANCE_ID === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+   else process.env.PAPERCLIP_INSTANCE_ID = ORIGINAL_INSTANCE_ID;
+   if (ORIGINAL_PUBLIC_URL === undefined) delete process.env.PAPERCLIP_PUBLIC_URL;
+@@ -259,3 +264,136 @@ describe("Better Auth cookie scoping", () => {
+     expect(trustedOrigins).not.toContain("http://board.example.test:3100");
+   });
+ });
++
++describe("Better Auth OIDC login", () => {
++  const origin = "https://paperclip.example.test";
++  const baseConfig = {
++    deploymentMode: "authenticated",
++    deploymentExposure: "private",
++    authBaseUrlMode: "explicit",
++    authPublicBaseUrl: origin,
++    authDisableSignUp: false,
++  } as Config;
++  const oidc = {
++    providerId: "kanidm",
++    displayName: "Kanidm",
++    discoveryUrl: "https://idm.example.test/oauth2/openid/paperclip/.well-known/openid-configuration",
++    clientId: "paperclip",
++  };
++  const create = (config: Partial<Config>) => createBetterAuthInstance({} as Db, { ...baseConfig, ...config }, [origin]);
++
++  it("registers no OIDC plugin or account linking when unconfigured", () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    const auth = create({});
++    expect(auth.options.plugins).toBeUndefined();
++    expect(auth.options.account?.accountLinking).toBeUndefined();
++  });
++
++  it("requires a client secret once configured", () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    expect(() => create({ authOidc: oidc })).toThrow(/client secret/);
++  });
++
++  it("keeps password auth working when OIDC discovery fails", async () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "client-secret");
++    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
++    const auth = create({ authOidc: oidc });
++    await expect(auth.$context).resolves.toBeDefined();
++  });
++
++  it("signs in with explicit endpoints when discovery is unreachable", async () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "client-secret");
++    const userInfoUrl = "https://idm.example.test/oauth2/openid/paperclip/userinfo";
++    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
++      const url = input instanceof Request ? input.url : String(input);
++      if (url !== userInfoUrl) throw new Error("offline");
++      expect(new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization")).toBe("Bearer access-token");
++      return Response.json({ sub: "oidc-user", email: "board@example.test", email_verified: true, name: "Board member" });
++    }));
++    const auth = create({
++      authOidc: {
++        ...oidc,
++        authorizationUrl: "https://idm.example.test/ui/oauth2",
++        tokenUrl: "https://idm.example.test/oauth2/token",
++        userInfoUrl,
++      },
++    });
++    const provider = (await auth.$context).socialProviders.find((candidate) => candidate.id === "kanidm")!;
++    const redirect = await provider.createAuthorizationURL({
++      state: "state",
++      codeVerifier: "verifier",
++      redirectURI: `${origin}/api/auth/callback/kanidm`,
++    });
++    expect(redirect.origin + redirect.pathname).toBe("https://idm.example.test/ui/oauth2");
++    const unverifiedToken = [
++      Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url"),
++      Buffer.from(JSON.stringify({ sub: "different-subject", email: "wrong@example.test", email_verified: true })).toString("base64url"),
++      "signature",
++    ].join(".");
++    expect(await provider.getUserInfo({ accessToken: "access-token", idToken: unverifiedToken })).toMatchObject({
++      user: { email: "board@example.test", emailVerified: true },
++      data: { sub: "oidc-user" },
++    });
++    expect(await provider.getUserInfo({ idToken: unverifiedToken })).toBeNull();
++  });
++
++  it("starts a PKCE sign-in and links only verified emails", async () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "client-secret");
++    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
++      issuer: "https://idm.example.test/oauth2/openid/paperclip",
++      authorization_endpoint: "https://idm.example.test/ui/oauth2",
++      token_endpoint: "https://idm.example.test/oauth2/token",
++      jwks_uri: "https://idm.example.test/oauth2/openid/paperclip/jwks",
++    })));
++    const auth = create({ authOidc: oidc });
++
++    expect(auth.options.plugins?.map((plugin) => plugin.id)).toEqual(["generic-oauth"]);
++    expect(auth.options.account?.accountLinking).toEqual({ enabled: true, requireLocalEmailVerified: true });
++    expect(auth.options.account?.additionalFields?.issuer).toMatchObject({ input: false, returned: false });
++
++    const provider = (await auth.$context).socialProviders.find((candidate) => candidate.id === "kanidm")!;
++    expect(provider.disableSignUp).toBe(true);
++    expect(provider.requiresIdTokenNonce).toBe(true);
++    const redirect = await provider.createAuthorizationURL({
++      state: "state",
++      codeVerifier: "verifier",
++      redirectURI: `${origin}/api/auth/callback/kanidm`,
++    });
++    expect(redirect.origin + redirect.pathname).toBe("https://idm.example.test/ui/oauth2");
++    expect(redirect.searchParams.get("scope")).toBe("openid email profile");
++    expect(redirect.searchParams.get("code_challenge_method")).toBe("S256");
++    expect(redirect.searchParams.get("redirect_uri")).toBe(`${origin}/api/auth/callback/kanidm`);
++  });
++
++  it("requires the local account to be verified before creating an OIDC link", async () => {
++    vi.stubEnv("BETTER_AUTH_SECRET", "oidc-test-secret-oidc-test-secret");
++    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "client-secret");
++    const auth = create({ authOidc: oidc });
++    const before = auth.options.databaseHooks!.account!.create!.before!;
++    const findUserById = vi.fn();
++    const context = { context: { internalAdapter: { findUserById } } } as Parameters<typeof before>[1];
++    const account = {
++      id: "link",
++      providerId: oidc.providerId,
++      userId: "local-user",
++      accountId: "oidc-user",
++      issuer: "https://idm.example.test",
++      createdAt: new Date(),
++      updatedAt: new Date(),
++    };
++
++    findUserById.mockResolvedValue({ emailVerified: false });
++    expect(await before(account, context)).toBe(false);
++    expect(findUserById).toHaveBeenCalledWith(account.userId);
++    findUserById.mockResolvedValue(null);
++    expect(await before(account, context)).toBe(false);
++    findUserById.mockResolvedValue({ emailVerified: true });
++    expect(await before(account, context)).toEqual({ data: account });
++    const credential = { ...account, providerId: "credential", issuer: undefined };
++    expect(await before(credential, null))
++      .toMatchObject({ data: { issuer: "local:credential" } });
++  });
++});
+diff --git a/server/src/app.ts b/server/src/app.ts
+index f35bcc9e6e71..01de5a71d07f 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -72,6 +72,7 @@ import { fileURLToPath } from "node:url";
+ import type { Db } from "@paperclipai/db";
+ import {
+   derivePaperclipViteHmrPort,
++  type AuthOidcConfig,
+   type DeploymentExposure,
+   type DeploymentMode,
+ } from "@paperclipai/shared";
+@@ -504,6 +505,7 @@ export async function createApp(
+     chatWebhookPublicBaseUrl?: string;
+     authReady: boolean;
+     companyDeletionEnabled: boolean;
++    authOidc?: Pick<AuthOidcConfig, "providerId" | "displayName">;
+     announcements?: { enabled: boolean; feedUrl: string };
+     instanceId?: string;
+     hostVersion?: string;
+@@ -541,6 +543,7 @@ export async function createApp(
+     deploymentMode: opts.deploymentMode,
+     deploymentExposure: opts.deploymentExposure,
+     authReady: opts.authReady,
++    authOidc: opts.authOidc,
+     companyDeletionEnabled: opts.companyDeletionEnabled,
+     databaseBackupHealth: opts.databaseBackupHealth,
+     isWarmStandby,
+diff --git a/server/src/auth/better-auth.ts b/server/src/auth/better-auth.ts
+index 0dd51a7d8877..305def38e856 100644
+--- a/server/src/auth/better-auth.ts
++++ b/server/src/auth/better-auth.ts
+@@ -1,8 +1,10 @@
+ import type { Request, RequestHandler } from "express";
+ import type { IncomingHttpHeaders } from "node:http";
+-import { betterAuth, type Auth } from "better-auth";
++import { betterAuth, type Auth, type BetterAuthOptions } from "better-auth";
++import { genericOAuth } from "better-auth/plugins";
+ import { drizzleAdapter } from "better-auth/adapters/drizzle";
+ import { toNodeHandler } from "better-auth/node";
++import { z } from "zod";
+ import type { Db } from "@paperclipai/db";
+ import {
+   authAccounts,
+@@ -44,7 +46,15 @@ type BetterAuthSessionResolver = {
+   api?: BetterAuthGetSessionApi;
+ };
+ 
+-type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver;
++type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & Pick<Auth, "options" | "$context">;
++
++const oidcUserInfoSchema = z.object({
++  sub: z.string().min(1),
++  email: z.email(),
++  email_verified: z.boolean().optional(),
++  name: z.string().optional(),
++  picture: z.string().optional(),
++});
+ 
+ const AUTH_COOKIE_PREFIX_FALLBACK = "default";
+ const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
+@@ -254,6 +264,11 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+       "For local development, set BETTER_AUTH_SECRET=paperclip-dev-secret in your .env file.",
+     );
+   }
++  const oidc = config.authOidc;
++  const oidcSecret = process.env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET;
++  if (oidc && !oidcSecret) {
++    throw new Error("OIDC login requires a client secret in PAPERCLIP_AUTH_OIDC_CLIENT_SECRET");
++  }
+   const disableSecureCookies = shouldDisableSecureAuthCookies({
+     deploymentMode: config.deploymentMode,
+     deploymentExposure: config.deploymentExposure,
+@@ -262,7 +277,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+     publicUrl,
+   });
+ 
+-  const authConfig = {
++  const authConfig: BetterAuthOptions = {
+     baseURL: baseUrl,
+     secret,
+     trustedOrigins,
+@@ -277,15 +292,20 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+     }),
+     account: {
+       additionalFields: {
+-        issuer: { type: "string" as const, required: false, input: false, returned: false },
++        issuer: { type: "string", required: false, input: false, returned: false },
+       },
++      ...(oidc ? { accountLinking: { enabled: true, requireLocalEmailVerified: true } } : {}),
+     },
+     databaseHooks: {
+       account: {
+         create: {
+-          before: async (account: { providerId: string; issuer?: unknown }) => ({
+-            data: { ...account, issuer: legacyAccountIssuerForCreate(account) },
+-          }),
++          before: async (account, context) => {
++            if (oidc && account.providerId === oidc.providerId) {
++              const user = await context?.context.internalAdapter.findUserById(account.userId);
++              if (user?.emailVerified !== true) return false;
++            }
++            return { data: { ...account, issuer: legacyAccountIssuerForCreate(account) } };
++          },
+         },
+       },
+     },
+@@ -324,8 +344,49 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+       : {}),
+   };
+ 
++  if (oidc) {
++    const userInfoUrl = oidc.userInfoUrl;
++    const oidcPlugin = genericOAuth({
++      config: [
++        {
++          providerId: oidc.providerId,
++          discoveryUrl: oidc.discoveryUrl,
++          accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
++          ...(oidc.authorizationUrl ? { authorizationUrl: oidc.authorizationUrl } : {}),
++          ...(oidc.tokenUrl ? { tokenUrl: oidc.tokenUrl } : {}),
++          ...(userInfoUrl
++            ? {
++                getUserInfo: async ({ accessToken }) => {
++                  if (!accessToken) return null;
++                  try {
++                    const response = await fetch(userInfoUrl, {
++                      headers: { Authorization: `Bearer ${accessToken}` },
++                      redirect: "error",
++                    });
++                    if (!response.ok) return null;
++                    const parsed = oidcUserInfoSchema.safeParse(await response.json());
++                    if (!parsed.success) return null;
++                    const { sub, email, email_verified, name, picture } = parsed.data;
++                    return { sub, email, emailVerified: email_verified === true, name: name ?? email, image: picture };
++                  } catch {
++                    return null;
++                  }
++                },
++              }
++            : { requireIdTokenVerification: true }),
++          clientId: oidc.clientId,
++          clientSecret: oidcSecret,
++          scopes: ["openid", "email", "profile"],
++          pkce: true,
++          disableSignUp: true,
++        },
++      ],
++    });
++    authConfig.plugins = [...(authConfig.plugins ?? []), oidcPlugin];
++  }
++
+   if (!baseUrl) {
+-    delete (authConfig as { baseURL?: string }).baseURL;
++    delete authConfig.baseURL;
+   }
+ 
+   const defaultAuth = betterAuth(authConfig);
+@@ -353,6 +414,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+   };
+ 
+   return {
++    options: defaultAuth.options,
++    $context: defaultAuth.$context,
+     handler: (request) => {
+       const auth = shouldDisableSecureAuthCookies({
+         ...cookieSecurityInput,
+diff --git a/server/src/config.ts b/server/src/config.ts
+index 538d6fa37033..e46c0382527b 100644
+--- a/server/src/config.ts
++++ b/server/src/config.ts
+@@ -19,9 +19,11 @@ import {
+   SECRET_PROVIDERS,
+   type BindMode,
+   type AuthBaseUrlMode,
++  type AuthOidcConfig,
+   type DeploymentExposure,
+   type DeploymentMode,
+   type SecretProvider,
++  authOidcConfigSchema,
+   inferBindModeFromHost,
+   resolveRuntimeBind,
+   validateConfiguredBindMode,
+@@ -74,6 +76,7 @@ export interface Config extends StorageConfig {
+   authPublicBaseUrl: string | undefined;
+   chatWebhookPublicBaseUrl: string | undefined;
+   authDisableSignUp: boolean;
++  authOidc: AuthOidcConfig | undefined;
+   databaseMode: DatabaseMode;
+   databaseUrl: string | undefined;
+   databaseMigrationUrl: string | undefined;
+@@ -244,6 +247,21 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
+     disableSignUpFromEnv !== undefined
+       ? disableSignUpFromEnv === "true"
+       : (fileConfig?.auth?.disableSignUp ?? false);
++  const oidcEnv = {
++    providerId: process.env.PAPERCLIP_AUTH_OIDC_PROVIDER_ID,
++    displayName: process.env.PAPERCLIP_AUTH_OIDC_DISPLAY_NAME,
++    discoveryUrl: process.env.PAPERCLIP_AUTH_OIDC_DISCOVERY_URL,
++    authorizationUrl: process.env.PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL,
++    tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
++    userInfoUrl: process.env.PAPERCLIP_AUTH_OIDC_USERINFO_URL,
++    clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
++  };
++  const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
++  if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {
++    const fields = oidcFromEnv.error.issues.map((issue) => issue.path.join(".")).join(", ");
++    throw new Error(`Invalid PAPERCLIP_AUTH_OIDC_* settings: ${fields}`);
++  }
++  const authOidc = oidcFromEnv.success ? oidcFromEnv.data : fileConfig?.auth?.oidc;
+   const allowedHostnamesFromEnvRaw = process.env.PAPERCLIP_ALLOWED_HOSTNAMES;
+   const allowedHostnamesFromEnv = allowedHostnamesFromEnvRaw
+     ? allowedHostnamesFromEnvRaw
+@@ -385,6 +403,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
+       process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL,
+     ),
+     authDisableSignUp,
++    authOidc,
+     databaseMode: fileDatabaseMode,
+     databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
+     databaseMigrationUrl: process.env.DATABASE_MIGRATION_URL,
+diff --git a/server/src/index.ts b/server/src/index.ts
+index 961e28c01ee5..ebf5a1ad70d7 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -1035,6 +1035,7 @@ async function startServerWithDatabaseTeardown(
+     authPublicBaseUrl: config.authPublicBaseUrl,
+     chatWebhookPublicBaseUrl: config.chatWebhookPublicBaseUrl,
+     authReady,
++    authOidc: config.authOidc && { providerId: config.authOidc.providerId, displayName: config.authOidc.displayName },
+     companyDeletionEnabled: config.companyDeletionEnabled,
+     announcements: { enabled: config.announcementsEnabled, feedUrl: config.announcementsFeedUrl },
+     pluginMigrationDb: pluginMigrationDb as any,
+diff --git a/server/src/routes/health.ts b/server/src/routes/health.ts
+index 6d1880ba5cd7..605df2b1e61b 100644
+--- a/server/src/routes/health.ts
++++ b/server/src/routes/health.ts
+@@ -4,7 +4,7 @@ import { Router } from "express";
+ import type { Db } from "@paperclipai/db";
+ import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+ import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
+-import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
++import type { AuthOidcConfig, DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+ import {
+   readPersistedDevServerStatus,
+   removeDevServerRestartRequest,
+@@ -126,6 +126,7 @@ export function healthRoutes(
+     deploymentMode: DeploymentMode;
+     deploymentExposure: DeploymentExposure;
+     authReady: boolean;
++    authOidc?: Pick<AuthOidcConfig, "providerId" | "displayName">;
+     companyDeletionEnabled: boolean;
+     serverInfo?: ServerInfoSnapshot;
+     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
+@@ -415,6 +416,7 @@ export function healthRoutes(
+         deploymentExposure: opts.deploymentExposure,
+         localAiLoginSupported: supportsLocalAiLogin(opts),
+         hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
++        ...(opts.authOidc ? { oidc: opts.authOidc } : {}),
+         commit,
+         bootstrapStatus,
+         bootstrapInviteActive,
+@@ -441,6 +443,7 @@ export function healthRoutes(
+       localAiLoginSupported: supportsLocalAiLogin(opts),
+       hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
+       authReady: opts.authReady,
++      ...(opts.authOidc ? { oidc: opts.authOidc } : {}),
+       bootstrapStatus,
+       bootstrapInviteActive,
+       features: {
+diff --git a/ui/src/api/auth.ts b/ui/src/api/auth.ts
+index 1f1f3ec1f83c..3dff603655ee 100644
+--- a/ui/src/api/auth.ts
++++ b/ui/src/api/auth.ts
+@@ -190,6 +190,13 @@ export const authApi = {
+     await authPost("/sign-up/email", input);
+   },
+ 
++  signInOidc: async (input: { providerId: string; callbackURL: string }) => {
++    const payload = await authPost("/sign-in/social", { provider: input.providerId, callbackURL: input.callbackURL });
++    const url = (payload as { url?: unknown } | null)?.url;
++    if (typeof url !== "string") throw new Error("Single sign-on is unavailable");
++    window.location.assign(url);
++  },
++
+   getProfile: async (): Promise<CurrentUserProfile> => {
+     const res = await fetch("/api/auth/profile", {
+       credentials: "include",
+diff --git a/ui/src/api/health.ts b/ui/src/api/health.ts
+index 54cf1ff96445..5c8fabcdf451 100644
+--- a/ui/src/api/health.ts
++++ b/ui/src/api/health.ts
+@@ -37,6 +37,7 @@ export type HealthStatus = {
+   localAiLoginSupported?: boolean;
+   hostedGoogleAiLoginSupported?: boolean;
+   authReady?: boolean;
++  oidc?: { providerId: string; displayName: string };
+   bootstrapStatus?: "ready" | "bootstrap_pending";
+   bootstrapInviteActive?: boolean;
+   /** The unclaimed Cloud app is ready; this response did not probe SQL. */
+diff --git a/ui/src/pages/Auth.test.tsx b/ui/src/pages/Auth.test.tsx
+index 099abfc95466..06ce5f79ea2c 100644
+--- a/ui/src/pages/Auth.test.tsx
++++ b/ui/src/pages/Auth.test.tsx
+@@ -14,6 +14,7 @@ import { ApiError } from "../api/client";
+ const getSessionMock = vi.hoisted(() => vi.fn());
+ const signInEmailMock = vi.hoisted(() => vi.fn());
+ const signUpEmailMock = vi.hoisted(() => vi.fn());
++const signInOidcMock = vi.hoisted(() => vi.fn());
+ const healthMock = vi.hoisted(() => vi.fn());
+ const beginCloudSignInMock = vi.hoisted(() => vi.fn());
+ 
+@@ -28,6 +29,7 @@ vi.mock("../api/auth", () => ({
+     getSession: () => getSessionMock(),
+     signInEmail: (input: unknown) => signInEmailMock(input),
+     signUpEmail: (input: unknown) => signUpEmailMock(input),
++    signInOidc: (input: unknown) => signInOidcMock(input),
+   },
+ }));
+ 
+@@ -231,6 +233,29 @@ describe("AuthPage", () => {
+     });
+   });
+ 
++  it("offers single sign-on only when the server advertises a provider", async () => {
++    const first = await mount();
++    expect(container.textContent).not.toContain("Sign in with");
++    await act(async () => {
++      first.root.unmount();
++    });
++
++    healthMock.mockResolvedValue({ status: "ok", deploymentMode: "authenticated", oidc: { providerId: "kanidm", displayName: "Kanidm" } });
++    const { root } = await mount("/auth?next=%2Fboard");
++    const button = [...container.querySelectorAll("button")].find((b) => b.textContent === "Sign in with Kanidm");
++    expect(button).toBeTruthy();
++    expect(container.querySelector('input[name="password"]')).toBeTruthy();
++
++    await act(async () => {
++      button!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
++    });
++    expect(signInOidcMock).toHaveBeenCalledWith({ providerId: "kanidm", callbackURL: "/board" });
++
++    await act(async () => {
++      root.unmount();
++    });
++  });
++
+   it("renders auth errors in an assertive alert region referenced by the inputs", async () => {
+     const { root } = await mount();
+ 
+diff --git a/ui/src/pages/Auth.tsx b/ui/src/pages/Auth.tsx
+index a00042dd8769..f90a568a1418 100644
+--- a/ui/src/pages/Auth.tsx
++++ b/ui/src/pages/Auth.tsx
+@@ -85,6 +85,13 @@ export function AuthPage() {
+     },
+   });
+ 
++  const oidcMutation = useMutation({
++    mutationFn: (providerId: string) => authApi.signInOidc({ providerId, callbackURL: nextPath }),
++    onError: (err) => {
++      setError(err instanceof Error ? err.message : "Authentication failed");
++    },
++  });
++
+   const canSubmit =
+     email.trim().length > 0 &&
+     password.trim().length > 0 &&
+@@ -118,6 +125,8 @@ export function AuthPage() {
+     return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={nextPath} />;
+   }
+ 
++  const oidc = healthQuery.data?.oidc;
++
+   return (
+     <div className="fixed inset-0 flex bg-background">
+       <div className="absolute top-4 right-4 z-10">
+@@ -223,6 +232,18 @@ export function AuthPage() {
+             </Button>
+           </form>
+ 
++          {oidc && mode === "sign_in" && (
++            <Button
++              type="button"
++              variant="outline"
++              className="mt-3 w-full"
++              disabled={oidcMutation.isPending}
++              onClick={() => oidcMutation.mutate(oidc.providerId)}
++            >
++              Sign in with {oidc.displayName}
++            </Button>
++          )}
++
+           <div className="mt-5 text-sm text-muted-foreground">
+             {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
+             <button

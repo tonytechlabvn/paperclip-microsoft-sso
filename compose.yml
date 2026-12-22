@@ -1,0 +1,59 @@
+# A minimal Paperclip with Microsoft sign-in. Settings: see env.example.
+# Already running Paperclip? Copy the image and the PAPERCLIP_AUTH_* lines instead.
+name: paperclip
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: paperclip-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: paperclip
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperclip -d paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  server:
+    image: ${IMAGE:-paperclip-microsoft-sso:2026.1214.0-1}
+    pull_policy: never
+    container_name: paperclip
+    restart: unless-stopped
+    ports:
+      # Only this machine. Put your https proxy or tunnel in front.
+      - "127.0.0.1:3100:3100"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3100"
+      SERVE_UI: "true"
+      DATABASE_URL: postgres://paperclip:${POSTGRES_PASSWORD:?}@db:5432/paperclip
+      PAPERCLIP_DEPLOYMENT_MODE: authenticated
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: private
+      PAPERCLIP_PUBLIC_URL: ${PUBLIC_URL:?}
+      PAPERCLIP_AUTH_DISABLE_SIGN_UP: ${DISABLE_SIGN_UP:?}
+      # Workaround for paperclipai/paperclip#18557. Remove both lines once a
+      # release contains the fix (paperclipai/paperclip#20710).
+      PAPERCLIP_ACPX_PROVIDER_PACKAGE_ROOT: /app
+      PAPERCLIP_ACPX_PROVIDER_PACKAGE_MANIFEST: /app/server/package.json
+      PAPERCLIP_AUTH_OIDC_PROVIDER_ID: entra
+      PAPERCLIP_AUTH_OIDC_DISPLAY_NAME: Microsoft
+      PAPERCLIP_AUTH_OIDC_DISCOVERY_URL: https://login.microsoftonline.com/${ENTRA_TENANT_ID:?}/v2.0/.well-known/openid-configuration
+      PAPERCLIP_AUTH_OIDC_CLIENT_ID: ${ENTRA_CLIENT_ID:?}
+      PAPERCLIP_AUTH_OIDC_CLIENT_SECRET: ${ENTRA_CLIENT_SECRET:?}
+      PAPERCLIP_AUTH_OIDC_TRUSTED_TENANT_ID: ${ENTRA_TENANT_ID:?}
+      PAPERCLIP_AUTH_OIDC_TRUSTED_EMAIL_DOMAIN: ${EMAIL_DOMAIN:?}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: ${PAPERCLIP_TOOL_ACTION_SIGNING_SECRET:?}
+    volumes:
+      - data:/paperclip
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  data:
