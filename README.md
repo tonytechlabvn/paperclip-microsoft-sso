@@ -96,7 +96,7 @@ Change `VERSION`, `COMMIT` and `DIGEST` in `build.sh` and the image name in `com
 ## Credits and licence
 
 - `patches/0001-oidc-sign-in.patch` is the work of [@caniko](https://github.com/caniko), from [paperclipai/paperclip#18439](https://github.com/paperclipai/paperclip/pull/18439), without one file that only their CI uses. If you want this in Paperclip itself, support that pull request.
-- `patches/0002-entra-tenant-email.patch`, the build and `add-user.sh` are by [TonyTechLab](https://tonytechlab.com), tony.nguyen@tonytechlab.com.
+- `patches/0002-entra-tenant-email.patch`, the build and `add-user.sh` are by [TONYTECHLAB TECHNOLOGY SOLUTIONS COMPANY LIMITED](https://tonytechlab.com), tony.nguyen@tonytechlab.com.
 - MIT, the same licence as Paperclip. See [LICENSE](LICENSE).
 
 ## Tiếng Việt
